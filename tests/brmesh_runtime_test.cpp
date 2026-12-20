@@ -405,6 +405,15 @@ int main() {
   half_state.write_pending = false; half.write_state(&half_state); test_now += 300; half.loop();
   check(drift.queued() == 2 && members_of(drift.payload(0)).size() == 4, "and carries on when that write arrives");
   drift.drain();
+  // The same with a light that shares only one of the bulbs, whose burst is then dropped.
+  BrmeshLight part; light::LightState part_state; part.set_parent(&drift); part.set_addresses({1, 2});
+  part.setup_state(&part_state);
+  half_state.write_pending = true;
+  part.write_state(&part_state); test_now += 300; part.loop(); drift.fail_burst();
+  check(half.is_drift_active() && !half.has_pending_write() && part.has_pending_write(),
+        "a waiting drift does not re-send after a dropped burst");
+  half_state.write_pending = false; test_now += 300; part.loop(); drift.drain();
+  restart();
 
   const unsigned published_while_drifting = half_state.published;
   drift.publish_report({1, true, 60, true, 0, 255, 0, false, 0, 0});
@@ -446,16 +455,59 @@ int main() {
   newer.write_state(&newer_state); newer.loop(); overlap.fail_burst();
   check(newer.has_pending_write() && older.has_pending_write(),
         "a light that still has a bulb to itself sends its state again after a dropped burst");
-  test_now += 300; older.loop(); newer.loop(); overlap.drain();
+  test_now += 300; older.loop();
+  check(overlap.queued() == 2 && members_of(overlap.payload(0)) == std::vector<uint16_t>{1},
+        "but only to the bulbs that nothing else has set since");
+  newer.loop();
+  check(overlap.queued() == 4 && members_of(overlap.payload(2)) == std::vector<uint16_t>({2, 3}),
+        "while the light that set its bulbs last re-sends to all of them");
+  overlap.drain();
   // Fresh writes, so that each light has its one retry again.
   older.write_state(&older_state); newer.write_state(&newer_state);
   test_now += 300; older.loop(); newer.loop(); overlap.drain();
   both.write_state(&both_state); test_now += 300; both.loop(); overlap.fail_burst();
   check(both.has_pending_write() && !older.has_pending_write() && !newer.has_pending_write(),
-        "lights whose bulbs were all set again by another light do not");
+        "lights whose bulbs were all set again by another light do not re-send");
   test_now += 300; both.loop(); overlap.drain();
   older.write_state(&older_state); test_now += 300; older.loop(); overlap.fail_burst();
   check(older.has_pending_write(), "until such a light is changed itself again");
+  test_now += 300; older.loop(); overlap.drain();
+  // Two lights that together cover every bulb of a third, their writes pending at the same time.
+  both.write_state(&both_state); test_now += 300; both.loop(); overlap.drain();
+  older.write_state(&older_state); newer.write_state(&newer_state);
+  test_now += 300; older.loop(); newer.loop(); overlap.fail_burst();
+  check(!both.has_pending_write() && older.has_pending_write() && newer.has_pending_write(),
+        "two lights that together set every bulb of a third count the same");
+  test_now += 300; older.loop(); newer.loop();
+  check(overlap.queued() == 4 && members_of(overlap.payload(0)) == std::vector<uint16_t>{1} &&
+            members_of(overlap.payload(2)) == std::vector<uint16_t>({2, 3}),
+        "and the shared bulb is re-sent by the light that commanded it last");
+
+  // A single bulb whose re-send is still waiting when a group light commands it: the re-send is dropped.
+  reset(); TestHub late; late.initialize(); BrmeshLight single_bulb; light::LightState single_bulb_state;
+  single_bulb.set_parent(&late); single_bulb.set_address(4); single_bulb.setup_state(&single_bulb_state);
+  BrmeshLight room; light::LightState room_state; room.set_parent(&late); room.set_addresses({4, 5});
+  room.setup_state(&room_state);
+  single_bulb.write_state(&single_bulb_state); single_bulb.loop(); late.fail_burst();
+  check(single_bulb.has_pending_write(), "a single-bulb light re-arms after a dropped burst");
+  room.write_state(&room_state); room.loop();
+  const size_t queued_for_room = late.queued();
+  test_now += 300; single_bulb.loop();
+  check(late.queued() == queued_for_room, "but sends nothing once another light has commanded its bulb");
+
+  // A light that runs a bulb-side mode and has lost one bulb to another light: its re-send stays partial.
+  reset(); TestHub moded; moded.initialize(); BrmeshLight mode_pair; light::LightState mode_pair_state;
+  mode_pair.set_parent(&moded); mode_pair.set_addresses({1, 2}); mode_pair.setup_state(&mode_pair_state);
+  mode_pair_state.output = &mode_pair;
+  BrmeshLight neighbor; light::LightState neighbor_state; neighbor.set_parent(&moded); neighbor.set_addresses({2, 3});
+  neighbor.setup_state(&neighbor_state);
+  mode_pair.write_state(&mode_pair_state); mode_pair.loop(); moded.drain();
+  BrmeshModeEffect fading("Fade"); fading.init_internal(&mode_pair_state); fading.set_scene({0x42, 0x04});
+  fading.start(); moded.drain();
+  neighbor.write_state(&neighbor_state); neighbor.loop(); moded.fail_burst();
+  mode_pair.loop();
+  check(moded.queued() == 2 && members_of(moded.payload(0)) == std::vector<uint16_t>{1} && moded.payload(1)[0] == 0x93,
+        "a partial re-send is not followed by a mode packet for the whole light");
 
   // --- pairing without the app --------------------------------------------------------------------------
   reset(); TestHub pair; pair.initialize(); pair.set_key_hex("41424344");

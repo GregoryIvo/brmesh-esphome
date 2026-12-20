@@ -399,8 +399,9 @@ class BrmeshLight : public light::LightOutput, public Component {
   void start_drift(const std::vector<BrmeshDriftColor> &colors, uint32_t interval_ms);
   void stop_drift();
   bool is_drift_active() const { return this->drift_active_; }
-  // Called by the hub when another light, a button or an action commands some or all of this light's bulbs.
-  void on_external_command(bool all_bulbs);
+  // Called by the hub when another light, a button or an action commands bulbs of this light. addresses:
+  // the bulbs commanded, or none for every bulb.
+  void on_external_command(const std::vector<uint16_t> &addresses);
 
  protected:
   struct MemberState {
@@ -415,7 +416,7 @@ class BrmeshLight : public light::LightOutput, public Component {
     uint32_t changed_ms;
   };
 
-  void dispatch_(const light::LightColorValues &values);
+  void dispatch_(const light::LightColorValues &values, bool resend = false);
   void dispatch_mode_();
   bool mode_active_{false};
   std::vector<uint8_t> mode_scene_;
@@ -425,6 +426,7 @@ class BrmeshLight : public light::LightOutput, public Component {
   void schedule_drift_step_();
   void cancel_drift_packets_();
   std::vector<uint16_t> targets_() const;
+  void claim_bulbs_();
   // Packet owner tags of the drift effect: 0 for the single-bulb steps, 1 + n for the group of color n.
   uintptr_t drift_owner_(size_t slot) const { return reinterpret_cast<uintptr_t>(this) + 1 + slot; }
   bool drift_active_{false};
@@ -445,8 +447,11 @@ class BrmeshLight : public light::LightOutput, public Component {
   light::LightState *state_{nullptr};
   bool write_pending_{false};
   bool has_last_write_{false};
-  // Another light, a button or an action has commanded every one of these bulbs since this light's last write.
-  bool superseded_{false};
+  // The bulbs that nothing else has commanded since this light's last command. A re-send after a dropped
+  // burst goes to these only.
+  std::vector<uint16_t> current_{};
+  // The pending write is such a re-send.
+  bool resend_{false};
   uint8_t retry_budget_{0};
   uint32_t last_dispatch_ms_{0};
   uint32_t last_write_ms_{0};

@@ -340,14 +340,13 @@ void BrmeshHub::notify_command(const BrmeshLight *source, const std::vector<uint
   for (auto &registered_light : this->lights_) {
     if (registered_light.light != nullptr && registered_light.light != source &&
         commanded(registered_light.address))
-      registered_light.light->on_external_command(true);
+      registered_light.light->on_external_command(addresses);
   }
   for (auto &group : this->group_lights_) {
     if (group.light == nullptr || group.light == source)
       continue;
-    const auto hit = std::count_if(group.addresses.begin(), group.addresses.end(), commanded);
-    if (hit > 0)
-      group.light->on_external_command(static_cast<size_t>(hit) == group.addresses.size());
+    if (std::any_of(group.addresses.begin(), group.addresses.end(), commanded))
+      group.light->on_external_command(addresses);
   }
 }
 
@@ -1336,7 +1335,7 @@ void BrmeshLight::write_state(light::LightState *state) {
   this->pending_values_ = state->current_values;
   this->last_values_ = this->pending_values_;
   this->has_last_write_ = true;
-  this->superseded_ = false;
+  this->resend_ = false;
   this->retry_budget_ = 1;
   this->write_pending_ = true;
 }
@@ -1361,16 +1360,20 @@ void BrmeshLight::loop() {
     return;
   this->last_dispatch_ms_ = now;
   this->write_pending_ = false;
+  const bool resend = this->resend_;
+  this->resend_ = false;
   if (this->drift_active_) {
     // This light's own change: the effect carries on, with the new brightness.
     this->drift_paused_ = false;
     this->dispatch_drift_(this->pending_values_);
     return;
   }
-  this->dispatch_(this->pending_values_);
+  this->dispatch_(this->pending_values_, resend);
   // A normal command ends the bulb-side animation; while an effect is selected, re-arm it right after so
-  // a brightness change from Home Assistant does not silently stop the mode.
-  if (this->mode_active_ && this->pending_values_.get_state() > 0.0f)
+  // a brightness change from Home Assistant does not silently stop the mode. Not after a re-send that left
+  // bulbs out: the mode packet would reach those too.
+  const size_t bulbs = this->addresses_.empty() ? 1 : this->addresses_.size();
+  if (this->mode_active_ && this->pending_values_.get_state() > 0.0f && (!resend || this->current_.size() == bulbs))
     this->dispatch_mode_();
 }
 
@@ -1394,6 +1397,7 @@ void BrmeshLight::stop_mode() {
   // did not change, so the bulbs leave the animation.
   if (this->has_last_write_) {
     this->pending_values_ = this->last_values_;
+    this->resend_ = false;
     this->write_pending_ = true;
   }
 }
@@ -1401,7 +1405,8 @@ void BrmeshLight::stop_mode() {
 void BrmeshLight::dispatch_mode_() {
   if (this->parent_ == nullptr || this->mode_scene_.empty())
     return;
-  this->parent_->notify_command(this, this->targets_());
+  this->claim_bulbs_();
+  this->parent_->notify_command(this, this->current_);
   // Owner 0 on purpose: the mode packet must queue behind (not cancel) the normal write just dispatched.
   if (!this->addresses_.empty())
     this->parent_->send_temp_group_scene_control(this->addresses_, this->mode_jiffies_, this->mode_scene_, 0);
@@ -1409,7 +1414,7 @@ void BrmeshLight::dispatch_mode_() {
     this->parent_->send_scene_control(this->address_, this->mode_jiffies_, this->mode_scene_, 0);
 }
 
-void BrmeshLight::dispatch_(const light::LightColorValues &values) {
+void BrmeshLight::dispatch_(const light::LightColorValues &values, bool resend) {
   // During a transition state is fractional. Any nonzero value is ON.
   const bool binary = values.get_state() > 0.0f;
   const float brightness = values.get_state() * values.get_brightness();
@@ -1425,11 +1430,19 @@ void BrmeshLight::dispatch_(const light::LightColorValues &values) {
   const uintptr_t owner = reinterpret_cast<uintptr_t>(this);
   // Whatever a drift effect of this light still has queued is older than this command.
   this->cancel_drift_packets_();
-  this->parent_->notify_command(this, this->targets_());
+  // A re-send after a dropped burst leaves out the bulbs that something else has commanded since. Any
+  // other command is this light's newest wish for every one of its bulbs.
+  if (!resend)
+    this->claim_bulbs_();
+  else if (this->current_.empty())
+    return;
   if (!this->addresses_.empty()) {
-    this->parent_->send_temp_group_light_state(this->addresses_, binary, brightness, red, green, blue, has_rgb,
+    const auto &targets = resend ? this->current_ : this->addresses_;
+    this->parent_->notify_command(this, targets);
+    this->parent_->send_temp_group_light_state(targets, binary, brightness, red, green, blue, has_rgb,
                                               has_color_temperature, color_temperature, owner);
   } else {
+    this->parent_->notify_command(this, {this->address_});
     this->parent_->send_light_state(this->address_, binary, brightness, red, green, blue, has_rgb,
                                     has_color_temperature, color_temperature, owner);
   }
@@ -1439,6 +1452,13 @@ std::vector<uint16_t> BrmeshLight::targets_() const {
   if (!this->addresses_.empty())
     return this->addresses_;
   return {this->address_};
+}
+
+void BrmeshLight::claim_bulbs_() {
+  if (!this->addresses_.empty())
+    this->current_ = this->addresses_;
+  else
+    this->current_.assign(1, this->address_);
 }
 
 void BrmeshLight::start_drift(const std::vector<BrmeshDriftColor> &colors, uint32_t interval_ms) {
@@ -1455,6 +1475,7 @@ void BrmeshLight::start_drift(const std::vector<BrmeshDriftColor> &colors, uint3
   // get their colors even where it does not.
   if (this->has_last_write_) {
     this->pending_values_ = this->last_values_;
+    this->resend_ = false;
     this->write_pending_ = true;
   }
   this->schedule_drift_step_();
@@ -1473,6 +1494,7 @@ void BrmeshLight::stop_drift() {
   // did not change, so every bulb goes back to the light's own color.
   if (this->has_last_write_) {
     this->pending_values_ = this->last_values_;
+    this->resend_ = false;
     this->write_pending_ = true;
   }
 }
@@ -1503,7 +1525,8 @@ void BrmeshLight::dispatch_drift_(const light::LightColorValues &values) {
   // Older packets of this light, whichever kind, are superseded by this command.
   this->parent_->cancel_pending(reinterpret_cast<uintptr_t>(this));
   this->cancel_drift_packets_();
-  this->parent_->notify_command(this, this->targets_());
+  this->claim_bulbs_();
+  this->parent_->notify_command(this, this->current_);
   // One group command per color: the bulbs holding it get that color at the light's brightness.
   for (size_t index = 0; index < this->drift_colors_.size(); index++) {
     std::vector<uint16_t> holders;
@@ -1576,11 +1599,19 @@ void BrmeshLight::drift_step_() {
                                  0.0f, this->drift_owner_(0), false);
 }
 
-void BrmeshLight::on_external_command(bool all_bulbs) {
-  // With every bulb commanded again, this light's last write is no longer anyone's newest wish, and it
-  // must not be re-sent after a dropped burst. If only some were, the others still depend on it.
-  if (all_bulbs)
-    this->superseded_ = true;
+void BrmeshLight::on_external_command(const std::vector<uint16_t> &addresses) {
+  // For these bulbs this light's last write is no longer the newest wish, so a re-send after a dropped
+  // burst must leave them out. No addresses means every bulb.
+  if (addresses.empty()) {
+    this->current_.clear();
+  } else {
+    this->current_.erase(std::remove_if(this->current_.begin(), this->current_.end(),
+                                        [&addresses](uint16_t address) {
+                                          return std::find(addresses.begin(), addresses.end(), address) !=
+                                                 addresses.end();
+                                        }),
+                         this->current_.end());
+  }
   if (!this->drift_active_)
     return;
   // The other command is the newest wish for these bulbs: stop changing them and give up the airtime.
@@ -1599,7 +1630,9 @@ void BrmeshLight::on_external_command(bool all_bulbs) {
 }
 
 void BrmeshLight::on_transmit_dropped(bool after_ble_reset) {
-  if (!this->has_last_write_ || this->write_pending_ || this->superseded_)
+  // Nothing to re-send if every bulb has been commanded by something else since, or while a drift waits
+  // for this light's own next change.
+  if (!this->has_last_write_ || this->write_pending_ || this->current_.empty() || this->drift_paused_)
     return;
   // One retry per user request, plus one more attempt once the BLE stack has been restarted.
   if (this->retry_budget_ == 0 && !after_ble_reset) {
@@ -1611,6 +1644,7 @@ void BrmeshLight::on_transmit_dropped(bool after_ble_reset) {
   ESP_LOGW(TAG, "BRmesh light write was dropped; re-sending the last requested state%s",
            after_ble_reset ? " after the BLE restart" : "");
   this->pending_values_ = this->last_values_;
+  this->resend_ = true;
   this->write_pending_ = true;
   this->last_dispatch_ms_ = 0;
 }

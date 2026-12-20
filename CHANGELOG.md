@@ -5,9 +5,10 @@
   `interval`, one bulb moves to another color. The ESP32 runs it with ordinary commands (one group command per
   color at the start and on a brightness change, then one direct command per change, no state query), so it
   keeps the brightness set in Home Assistant, which the bulb-side modes cannot.
-- Entities that share bulbs: a command from another entity, a button or an action ends a running drift on the
-  bulbs it covers, and after a dropped burst only the entity that commanded the bulbs last re-sends its state.
-  Before, every entity re-sent its last state, so an older one could overwrite a newer one.
+- Entities that share bulbs: a command from another entity, a button or an action ends a running drift on a
+  light whose bulbs it covers. After a dropped burst an entity re-sends its state only to the bulbs that
+  nothing else has commanded since. Before, every entity re-sent its last state to all of its bulbs, so an
+  older state could overwrite a newer one.
 
 ## 2026-12-19
 - ESPHome 2026.12 compatibility: the 21 built-in modes are now added through the light's `effects:` list

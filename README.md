@@ -135,8 +135,8 @@ cannot overwrite a fresh value, and a bulb that ignored an OFF command shows up 
 state options are off, entities are optimistic (they show what was requested).
 
 Entities may share bulbs (all bulbs, and the same bulbs in halves or rooms). The bulbs show whatever was sent
-last, the other entities follow the bulbs' replies, and after a dropped burst only the entity that commanded
-the bulbs last sends its state again.
+last and the other entities follow the bulbs' replies. After a dropped burst an entity sends its state again
+only to the bulbs that no other entity, button or action has commanded since.
 
 Polling keeps the BLE scanner running. On a shared-radio chip such as the ESP32-C3 that costs a little transmit
 reliability; if commands start missing bulbs, lengthen `state_poll_interval` first.
