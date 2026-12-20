@@ -3,8 +3,7 @@ import esphome.config_validation as cv
 from esphome.components import light
 from esphome.components.light.effects import register_rgb_effect
 from esphome.components.light.types import LightEffect
-from esphome.const import CONF_NAME, CONF_OUTPUT_ID, CONF_ID
-from esphome.core import ID
+from esphome.const import CONF_EFFECTS, CONF_NAME, CONF_OUTPUT_ID
 
 from . import brmesh_ns, BrmeshHub
 
@@ -123,7 +122,42 @@ def validate_address_mode(config):
     return config
 
 
+def add_builtin_effects(config):
+    """Append the app's built-in modes to the light's ``effects:`` list before it is validated.
+
+    ESPHome builds each light's effect table in one place, from the validated ``effects:`` list. Passing the
+    presets through that list (as ordinary ``brmesh_mode`` effects) keeps this component independent of how
+    the table is stored: the signature of ``LightState::add_effects()`` has changed between ESPHome releases,
+    and in 2026.12 it replaces the table, takes a pointer and a count, and only exists when some light has
+    configured effects.
+
+    Presets whose name the YAML already uses are skipped, so a user effect can override a built-in one, and
+    running this twice on the same config adds nothing.
+    """
+    if not isinstance(config, dict) or not cv.boolean(config.get(CONF_BUILTIN_EFFECTS, True)):
+        return config
+    effects = config.get(CONF_EFFECTS) or []
+    if not isinstance(effects, list):
+        effects = [effects]
+    taken = set()
+    for item in effects:
+        if not isinstance(item, dict):
+            continue
+        for effect_conf in item.values():
+            if isinstance(effect_conf, dict) and effect_conf.get(CONF_NAME) is not None:
+                taken.add(str(effect_conf[CONF_NAME]).lower())
+    builtin = [
+        {"brmesh_mode": {CONF_NAME: name, CONF_PRESET: key}}
+        for key, (name, _style, _colors) in PRESETS.items()
+        if name.lower() not in taken
+    ]
+    config = dict(config)
+    config[CONF_EFFECTS] = list(effects) + builtin
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
+    add_builtin_effects,
     light.RGB_LIGHT_SCHEMA.extend(
         {
             cv.GenerateID(CONF_OUTPUT_ID): cv.declare_id(BrmeshLight),
@@ -132,7 +166,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_ADDRESSES): cv.ensure_list(cv.int_range(min=1, max=65535)),
             cv.Optional(CONF_SUPPORTS_COLD_WARM, default=True): cv.boolean,
             cv.Optional(CONF_DEFAULT_TRANSITION_LENGTH, default="0s"): cv.positive_time_period_milliseconds,
-            # Add the app's 21 built-in fade/flash modes as effects. Set false to keep the list short.
+            # Add the app's 21 built-in fade/flash modes as effects (see add_builtin_effects). Set false to
+            # keep the list short.
             cv.Optional(CONF_BUILTIN_EFFECTS, default=True): cv.boolean,
         }
     ).extend(cv.COMPONENT_SCHEMA),
@@ -151,13 +186,5 @@ async def to_code(config):
     if CONF_ADDRESSES in config:
         cg.add(var.set_addresses(config[CONF_ADDRESSES]))
     cg.add(var.set_supports_cold_warm(config[CONF_SUPPORTS_COLD_WARM]))
-    if config[CONF_BUILTIN_EFFECTS]:
-        state = await cg.get_variable(config[CONF_ID])
-        effects = []
-        for key, (name, style, colors) in PRESETS.items():
-            effect_id = ID(f"{config[CONF_OUTPUT_ID].id}_mode_{key}", is_declaration=True, type=BrmeshModeEffect)
-            effect = cg.new_Pvariable(effect_id, name)
-            cg.add(effect.set_scene(scene_bytes(style, colors)))
-            cg.add(effect.set_jiffies(speed_to_jiffies(style, 1)))
-            effects.append(effect)
-        cg.add(state.add_effects(effects))
+    # The built-in modes are already in config[CONF_EFFECTS] (add_builtin_effects), so register_light() above
+    # generated them together with any effects from the YAML.

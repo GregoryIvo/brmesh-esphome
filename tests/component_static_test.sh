@@ -102,6 +102,18 @@ expect_file_contains "lights publish only when the aggregate changes" \
   "components/brmesh/brmesh.cpp" \
   "if (!this->values_differ_(values, this->state_->remote_values))"
 
+expect_file_contains "built-in modes are added through the light's effects list" \
+  "components/brmesh/light.py" \
+  "    add_builtin_effects,"
+
+# LightState::add_effects() is ESPHome's own codegen call; its signature changes between ESPHome releases.
+if grep -n "\.add_effects(" "components/brmesh/light.py"; then
+  printf 'FAIL light.py should not call LightState::add_effects() directly\n'
+  failures=$((failures + 1))
+else
+  printf 'PASS light.py leaves the effect table to ESPHome\n'
+fi
+
 if sed -n '/void BrmeshLight::apply_report/,/^}/p' "components/brmesh/brmesh.cpp" | grep -n "perform("; then
   printf 'FAIL decoded report application should not perform a LightCall\n'
   failures=$((failures + 1))

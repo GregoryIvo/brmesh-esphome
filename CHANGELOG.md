@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-19
+- ESPHome 2026.12 compatibility: the 21 built-in modes are now added through the light's `effects:` list
+  instead of calling `LightState::add_effects()` directly, which no longer compiles (`'class
+  esphome::light::LightState' has no member named 'add_effects'`). Effects from the YAML and the built-in modes
+  share one table; a YAML effect with the same name as a built-in mode replaces it.
+
 ## 2026-10-21
 - Licensed under EPL-2.0.
 
