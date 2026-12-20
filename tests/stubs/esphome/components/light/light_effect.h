@@ -14,4 +14,15 @@ class LightEffect {
   LightState *state_{nullptr};
   const char *name_;
 };
+#ifndef BRMESH_TEST_OLD_ESPHOME
+inline bool LightState::set_external_state(const LightColorValues &values) {
+  if (write_pending)
+    return false;
+  const bool had_effect = effect != nullptr;
+  if (had_effect) { auto *stopping = effect; effect = nullptr; stopping->stop(); }
+  current_values = values; remote_values = values;
+  if (had_effect) published++;
+  return true;
+}
+#endif
 }

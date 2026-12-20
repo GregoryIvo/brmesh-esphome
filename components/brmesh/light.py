@@ -3,7 +3,15 @@ import esphome.config_validation as cv
 from esphome.components import light
 from esphome.components.light.effects import register_rgb_effect
 from esphome.components.light.types import LightEffect
-from esphome.const import CONF_EFFECTS, CONF_NAME, CONF_OUTPUT_ID
+from esphome.const import (
+    CONF_BLUE,
+    CONF_EFFECTS,
+    CONF_GREEN,
+    CONF_INTERVAL,
+    CONF_NAME,
+    CONF_OUTPUT_ID,
+    CONF_RED,
+)
 
 from . import brmesh_ns, BrmeshHub
 
@@ -21,6 +29,7 @@ CONF_JIFFIES = "jiffies"
 
 BrmeshLight = brmesh_ns.class_("BrmeshLight", light.LightOutput, cg.Component)
 BrmeshModeEffect = brmesh_ns.class_("BrmeshModeEffect", LightEffect)
+BrmeshDriftEffect = brmesh_ns.class_("BrmeshDriftEffect", LightEffect)
 
 # Scene colour bytes (BLESceneInfo.parseScene): cold 16, warm 8, green 4, red 2, blue 1.
 COLOR_BITS = {
@@ -111,6 +120,63 @@ async def brmesh_mode_effect_to_code(config, effect_id):
         colors = config[CONF_COLORS]
     cg.add(var.set_scene(scene_bytes(style, colors)))
     cg.add(var.set_jiffies(config.get(CONF_JIFFIES, speed_to_jiffies(style, config[CONF_SPEED]))))
+    return var
+
+
+# Color names for the drift effect, as red, green, blue (0..1). The same names as the bulb-side modes use,
+# without the ones that are not a color of the RGB LEDs.
+DRIFT_COLORS = {
+    "red": (1.0, 0.0, 0.0),
+    "green": (0.0, 1.0, 0.0),
+    "blue": (0.0, 0.0, 1.0),
+    "purple": (1.0, 0.0, 1.0),
+    "cyan": (0.0, 1.0, 1.0),
+    "yellow": (1.0, 1.0, 0.0),
+    "white": (1.0, 1.0, 1.0),
+}
+DRIFT_MAX_COLORS = 8  # BrmeshDriftEffect::MAX_COLORS
+
+DRIFT_COLOR_SCHEMA = cv.Schema(
+    {
+        cv.Optional(CONF_RED, default=0.0): cv.percentage,
+        cv.Optional(CONF_GREEN, default=0.0): cv.percentage,
+        cv.Optional(CONF_BLUE, default=0.0): cv.percentage,
+    }
+)
+
+
+def drift_color(value):
+    """A color name, or a mapping such as ``{red: 100%, green: 40%}``. Returns the mapping."""
+    if isinstance(value, dict):
+        color = DRIFT_COLOR_SCHEMA(value)
+    else:
+        red, green, blue = DRIFT_COLORS[cv.one_of(*DRIFT_COLORS, lower=True)(value)]
+        color = {CONF_RED: red, CONF_GREEN: green, CONF_BLUE: blue}
+    if not any(color[channel] > 0 for channel in (CONF_RED, CONF_GREEN, CONF_BLUE)):
+        raise cv.Invalid("A drift color needs some red, green or blue; the effect never turns a bulb off")
+    return color
+
+
+@register_rgb_effect(
+    "brmesh_drift",
+    BrmeshDriftEffect,
+    "BRMesh Drift",
+    {
+        cv.Required(CONF_COLORS): cv.All(
+            cv.ensure_list(drift_color), cv.Length(min=2, max=DRIFT_MAX_COLORS)
+        ),
+        # Roughly how often one bulb of the light changes color. Each change is one command on air.
+        cv.Optional(CONF_INTERVAL, default="10s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=cv.TimePeriod(seconds=3), max=cv.TimePeriod(hours=1)),
+        ),
+    },
+)
+async def brmesh_drift_effect_to_code(config, effect_id):
+    var = cg.new_Pvariable(effect_id, config[CONF_NAME])
+    for color in config[CONF_COLORS]:
+        cg.add(var.add_color(color[CONF_RED], color[CONF_GREEN], color[CONF_BLUE]))
+    cg.add(var.set_interval(config[CONF_INTERVAL]))
     return var
 
 

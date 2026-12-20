@@ -15,7 +15,14 @@ struct LightColorValues {
  void as_ct(float lo,float hi,float *ct,float *b) const {*ct=(color_temperature-lo)/(hi-lo);*b=state*brightness;}
 };
 class LightOutput;
-struct LightState { LightColorValues current_values,remote_values; unsigned published=0; LightOutput *output=nullptr; void publish_state() {published++;} LightOutput *get_output() const {return output;} };
+class LightEffect;
+// effect: the running effect, set by the test. write_pending: ESPHome still has a write of its own to deliver.
+struct LightState { LightColorValues current_values,remote_values; unsigned published=0; LightOutput *output=nullptr; LightEffect *effect=nullptr; bool write_pending=false; void publish_state() {published++;} LightOutput *get_output() const {return output;}
+#ifndef BRMESH_TEST_OLD_ESPHOME
+ // As in ESPHome: takes over a state seen elsewhere, ends a running effect, writes nothing. Defined in light_effect.h.
+ bool set_external_state(const LightColorValues &values);
+#endif
+};
 struct LightTraits { void set_supported_color_modes(std::initializer_list<ColorMode>) {} void set_min_mireds(float) {} void set_max_mireds(float) {} };
 class LightOutput { public: virtual ~LightOutput()=default; virtual LightTraits get_traits()=0; virtual void setup_state(LightState *) {} virtual void write_state(LightState *)=0; };
 }

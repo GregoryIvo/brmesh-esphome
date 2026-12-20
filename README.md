@@ -22,7 +22,8 @@ New here? Read the [step-by-step walkthrough](docs/walkthrough.md). Curious how 
 - On/off, brightness, RGB, cold/warm white.
 - **Real state**: bulbs answer status queries, so Home Assistant shows what the bulbs are doing, including a
   bulb that missed a command or came back on after a power cut.
-- **Effects**: the bulbs' 21 built-in fade/flash animations plus your own color sequences, running on the bulbs.
+- **Effects**: the bulbs' 21 built-in fade/flash animations plus your own color sequences, running on the bulbs,
+  and a slow, dimmable color drift that the ESP32 runs one bulb at a time.
 - **Pairing without the app**: put a bulb in pairing mode, press a button, done.
 - Reliability engineered from the app's behaviour: 1.5 s continuous airtime per command, newest command wins,
   automatic retry and BLE stack restart, maximum TX power.
@@ -133,6 +134,10 @@ level and color of the most recent such report. Reports older than the last comm
 cannot overwrite a fresh value, and a bulb that ignored an OFF command shows up as the group staying ON. If the
 state options are off, entities are optimistic (they show what was requested).
 
+Entities may share bulbs (all bulbs, and the same bulbs in halves or rooms). The bulbs show whatever was sent
+last, the other entities follow the bulbs' replies, and after a dropped burst only the entity that commanded
+the bulbs last sends its state again.
+
 Polling keeps the BLE scanner running. On a shared-radio chip such as the ESP32-C3 that costs a little transmit
 reliability; if commands start missing bulbs, lengthen `state_poll_interval` first.
 
@@ -167,6 +172,39 @@ light:
 
 Colors: `off, red, green, blue, purple, cyan, yellow, white, warm_white, cold_white`, up to nine per sequence.
 Preset keys are the preset names in snake case (`full_color_fade`, `red_blue_flash`, `valentines_day`, ...).
+
+### Drift: a slow color mix that follows the brightness
+
+The bulb-side modes always run at full brightness, and every bulb of the light plays the same sequence in
+step. `brmesh_drift` is a second kind of effect, run by the ESP32 with ordinary light commands: every bulb of
+the light holds one of the colors you list, and about once per `interval` one bulb moves to another color. A
+bulb leaves the most common color for the least common one, so the mix stays even, and the bulb that has held
+its color longest goes first. No bulb flashes or goes dark, and the brightness slider works as usual.
+
+```yaml
+light:
+  - platform: brmesh
+    brmesh_id: brmesh_hub
+    name: Roofline
+    addresses: [1, 2, 3, 4, 5, 6, 7, 8]
+    effects:
+      - brmesh_drift:
+          name: Red and green drift
+          colors: [red, green]      # 2 to 8 colors
+          interval: 10s             # the default; 3s to 1h
+```
+
+Colors: `red, green, blue, purple, cyan, yellow, white`, or your own mix such as `{red: 100%, green: 40%}`.
+Every bulb starts on the first color.
+
+On air: starting the effect or changing the brightness sends one group command per color in use. Every change
+after that is one direct command to one bulb, sent only while nothing else is queued and without a state
+query, so a change never delays a command from Home Assistant. While the effect runs, the entity keeps its own
+color and ignores the colors the bulbs report; pick "None" to give every bulb that color back.
+
+If another entity, a button or an action commands any of the same bulbs, the effect ends. (ESPHome versions
+without `LightState::set_external_state()` cannot end an effect without a write; there it stays selected,
+sends nothing, and carries on when the light itself is changed again.)
 
 ## Pairing New Bulbs Without The App
 

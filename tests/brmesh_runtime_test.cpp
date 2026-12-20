@@ -27,6 +27,12 @@ class TestHub : public BrmeshHub {
     event(ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT);
   }
   void drain() { for (unsigned n = 0; queued() && n < 200; n++) complete_one(); }
+  // Three failed attempts in a row: the hub gives up on everything that is queued.
+  void fail_burst() {
+    fake_ble::config_result = 1;
+    for (unsigned i = 0; i < 3; i++) { process_send_queue_(); event(ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT); test_now += 250; }
+    fake_ble::config_result = ESP_OK;
+  }
   bool scan_started() const { return scan_started_; }
   bool idle() const { return tx_state_ == TxState::IDLE; }
   bool advertising() const { return tx_state_ == TxState::ADVERTISING; }
@@ -286,6 +292,170 @@ int main() {
   check(modes.queued() == 2 && modes.payload(1)[0] == 0x93, "stopping the effect sends the ordinary state back");
   modes.drain(); test_now += 1000; mode_state.current_values.set_brightness(0.6f); mode_light.write_state(&mode_state); mode_light.loop();
   check(modes.queued() == 2, "no mode packet follows a normal write once the effect is stopped");
+
+  // --- drift effect: the ESP32 moves bulbs between colors, one at a time -----------------------------------
+  auto members_of = [](const std::vector<uint8_t> &payload) {
+    std::vector<uint16_t> out;
+    for (unsigned bit = 0; bit < 104; bit++) {
+      if (payload[5 + bit / 8] & (1 << (bit % 8)))
+        out.push_back(payload[2] + bit);
+    }
+    return out;
+  };
+  auto group_rgb = [](uint8_t level, uint8_t red, uint8_t green) {
+    return BrmeshProtocol::build_group_control_payload(
+        43050, 253, BrmeshProtocol::build_group_light_command(true, level, red, green, 0, true, false, 0, 0));
+  };
+  reset(); TestHub drift; drift.initialize(); drift.set_query_after_write(true);
+  BrmeshLight half; light::LightState half_state; half.set_parent(&drift); half.set_addresses({1, 3, 5, 7});
+  half.setup_state(&half_state); half_state.output = &half;
+  BrmeshLight whole; light::LightState whole_state; whole.set_parent(&drift); whole.set_addresses({1, 2, 3, 4, 5, 6, 7});
+  whole.setup_state(&whole_state); whole_state.output = &whole;
+  half_state.current_values.set_brightness(0.2f); half_state.remote_values = half_state.current_values; half.write_state(&half_state); half.loop(); drift.drain();
+  BrmeshDriftEffect drifting("Red and green drift"); drifting.init_internal(&half_state);
+  drifting.add_color(1.0f, 0.0f, 0.0f); drifting.add_color(0.0f, 1.0f, 0.0f); drifting.set_interval(10000);
+  half_state.effect = &drifting; drifting.start();
+  check(half.is_drift_active() && half.has_pending_write(), "starting the drift asks for a write of the colors");
+  test_now += 300; half.loop();
+  uint32_t dispatched = test_now;
+  check(drift.queued() == 2 && members_of(drift.payload(0)) == std::vector<uint16_t>{1, 3, 5, 7} &&
+            drift.payload(1) == group_rgb(25, 255, 0),
+        "every bulb starts on the first color, at the light's brightness");
+  drift.drain();
+  test_now = dispatched + 5999; half.loop();
+  check(drift.queued() == 0, "no bulb changes before 60 % of the interval has passed");
+  test_now = dispatched + 14001; drift.enqueue(9, 500); half.loop();
+  check(drift.queued() == 1, "a step waits while anything else is on air");
+  drift.drain(); half.loop();
+  check(drift.queued() == 1 && drift.payload(0)[0] == 0x72, "a step is one direct command, with no membership packet");
+  const uint8_t first_changed = drift.queued() == 1 ? drift.payload(0)[1] : 0;
+  check((first_changed == 1 || first_changed == 3 || first_changed == 5 || first_changed == 7) &&
+            drift.payload(0)[2] == 25 && drift.payload(0)[3] == 0 && drift.payload(0)[4] == 0 && drift.payload(0)[5] == 255,
+        "one bulb moves to the second color at the same brightness");
+  size_t aired = fake_ble::packets.size(); drift.drain();
+  check(fake_ble::packets.size() == aired + 1, "a step is not followed by a state query");
+  half.loop();
+  check(drift.queued() == 0, "the next step waits for its own interval");
+
+  test_now += 14001;  // a step is due, but the light's own change goes first
+  half_state.current_values.set_brightness(0.5f); half_state.remote_values = half_state.current_values; half.write_state(&half_state); half.loop();
+  check(drift.queued() == 4 && drift.payload(1) == group_rgb(64, 255, 0) && drift.payload(3) == group_rgb(64, 0, 255),
+        "a brightness change is one group command per color in use");
+  check(members_of(drift.payload(0)).size() == 3 && members_of(drift.payload(2)) == std::vector<uint16_t>{first_changed},
+        "every bulb keeps the color it holds");
+  half_state.current_values.set_brightness(0.6f); half_state.remote_values = half_state.current_values; half.write_state(&half_state); test_now += 300; half.loop();
+  check(drift.queued() == 4 && drift.payload(1) == group_rgb(76, 255, 0) && drift.payload(3) == group_rgb(76, 0, 255),
+        "a newer brightness replaces the queued commands of the older one");
+  dispatched = test_now; drift.drain();
+  test_now = dispatched + 5999; half.loop();
+  check(drift.queued() == 0, "a brightness change is followed by a full interval without a step");
+
+  // One step per call, each well past the longest wait.
+  auto step = [&]() {
+    test_now += 14001; half.loop();
+    auto payload = drift.queued() == 1 ? drift.payload(0) : std::vector<uint8_t>(6, 0);
+    drift.drain();
+    return payload;
+  };
+  auto second = step(), third = step();
+  check(second[0] == 0x72 && second[5] == 255 && second[1] != first_changed && third[5] == 255 &&
+            third[1] != first_changed && third[1] != second[1],
+        "bulbs leave the more common color until the mix is even, each bulb only once");
+  auto fourth = step();
+  check(fourth[0] == 0x72 && fourth[2] == 76 && fourth[4] == 255 && fourth[5] == 0 && fourth[1] != third[1],
+        "then a bulb moves back, and not the one that has just changed");
+  auto fifth = step();
+  check(fifth[0] == 0x72 && fifth[5] == 255 && fifth[1] != fourth[1],
+        "the bulb that has held its color longest goes next, not the one that has just moved back");
+
+  // Another light that shares these bulbs sends a command while this one still holds an unsent change.
+  half.write_state(&half_state);
+  whole_state.current_values.set_brightness(0.1f); whole.write_state(&whole_state); test_now += 300; whole.loop();
+#ifndef BRMESH_TEST_OLD_ESPHOME
+  check(!half.is_drift_active() && half_state.effect == nullptr && !half.has_pending_write(),
+        "another light's command ends the drift, and this light sends nothing");
+#else
+  check(half.is_drift_active() && !half.has_pending_write(),
+        "on ESPHome without set_external_state the drift stays selected and this light sends nothing");
+#endif
+  drift.drain(); aired = fake_ble::packets.size();
+  test_now += 60000; half.loop(); drift.drain();
+  check(fake_ble::packets.size() == aired, "no bulb changes color after another light took over");
+#ifdef BRMESH_TEST_OLD_ESPHOME
+  half.write_state(&half_state); test_now += 300; half.loop();
+  check(drift.queued() == 4, "there the drift carries on with this light's next own change");
+  drift.drain();
+#endif
+
+  auto restart = [&]() {
+    half_state.effect = &drifting; drifting.start(); half.write_state(&half_state);
+    test_now += 300; half.loop(); drift.drain();
+  };
+  restart();
+  drift.send_temp_group_on_off({1, 2, 3, 4, 5, 6, 7}, false); drift.drain();
+  aired = fake_ble::packets.size(); test_now += 60000; half.loop(); drift.drain();
+  check(fake_ble::packets.size() == aired, "an all-off button is not undone bulb by bulb");
+
+  restart();
+  half_state.write_pending = true;  // ESPHome has a call for this light that it has not written yet
+  whole.write_state(&whole_state); test_now += 300; whole.loop(); drift.drain();
+  aired = fake_ble::packets.size(); test_now += 60000; half.loop(); drift.drain();
+  check(half.is_drift_active() && fake_ble::packets.size() == aired,
+        "a drift that cannot be ended yet still sends nothing");
+  half_state.write_pending = false; half.write_state(&half_state); test_now += 300; half.loop();
+  check(drift.queued() == 2 && members_of(drift.payload(0)).size() == 4, "and carries on when that write arrives");
+  drift.drain();
+
+  const unsigned published_while_drifting = half_state.published;
+  drift.publish_report({1, true, 60, true, 0, 255, 0, false, 0, 0});
+  check(half_state.published == published_while_drifting && half_state.remote_values.get_red() == 1.0f,
+        "one bulb's color is not taken for the color of a drifting light");
+
+  test_now += 14001; half.loop();
+  check(drift.queued() == 1, "a step is queued");
+  half_state.effect = nullptr; drifting.stop();
+  check(drift.queued() == 0, "stopping the drift drops its queued step at once");
+  test_now += 300; half.loop();
+  check(!half.is_drift_active() && drift.queued() == 2 && members_of(drift.payload(0)).size() == 4 &&
+            drift.payload(1) == BrmeshProtocol::build_group_control_payload(
+                                    43050, 253, BrmeshProtocol::build_group_light_command(true, 76, 255, 255, 255, true, false, 0, 0)),
+        "and gives every bulb the light's own color");
+  drift.drain(); aired = fake_ble::packets.size(); test_now += 60000; half.loop(); drift.drain();
+  check(fake_ble::packets.size() == aired, "no step follows once the drift is stopped");
+
+  // A single bulb drifts through its colors in turn.
+  reset(); TestHub lone; lone.initialize(); BrmeshLight bulb9; light::LightState bulb9_state;
+  bulb9.set_parent(&lone); bulb9.set_address(9); bulb9.setup_state(&bulb9_state); bulb9_state.output = &bulb9;
+  BrmeshDriftEffect cycling("Cycle"); cycling.init_internal(&bulb9_state);
+  cycling.add_color(1.0f, 0.0f, 0.0f); cycling.add_color(0.0f, 1.0f, 0.0f); cycling.add_color(0.0f, 0.0f, 1.0f);
+  cycling.set_interval(4000); bulb9_state.effect = &cycling; cycling.start();
+  bulb9.write_state(&bulb9_state); bulb9.loop();
+  check(lone.queued() == 1 && lone.payload(0)[0] == 0x72 && lone.payload(0)[1] == 9 && lone.payload(0)[4] == 255,
+        "a single-bulb light starts its drift with one direct command");
+  lone.drain(); test_now += 5601; bulb9.loop();
+  check(lone.queued() == 1 && lone.payload(0)[1] == 9 && lone.payload(0)[4] == 0, "and then moves on to another color");
+
+  // --- overlapping lights and retries ----------------------------------------------------------------------
+  reset(); TestHub overlap; overlap.initialize(); BrmeshLight older; light::LightState older_state;
+  older.set_parent(&overlap); older.set_addresses({1, 2}); older.setup_state(&older_state);
+  BrmeshLight newer; light::LightState newer_state; newer.set_parent(&overlap); newer.set_addresses({2, 3});
+  newer.setup_state(&newer_state);
+  BrmeshLight both; light::LightState both_state; both.set_parent(&overlap); both.set_addresses({1, 2, 3});
+  both.setup_state(&both_state);
+  older.write_state(&older_state); older.loop(); overlap.drain();
+  newer.write_state(&newer_state); newer.loop(); overlap.fail_burst();
+  check(newer.has_pending_write() && older.has_pending_write(),
+        "a light that still has a bulb to itself sends its state again after a dropped burst");
+  test_now += 300; older.loop(); newer.loop(); overlap.drain();
+  // Fresh writes, so that each light has its one retry again.
+  older.write_state(&older_state); newer.write_state(&newer_state);
+  test_now += 300; older.loop(); newer.loop(); overlap.drain();
+  both.write_state(&both_state); test_now += 300; both.loop(); overlap.fail_burst();
+  check(both.has_pending_write() && !older.has_pending_write() && !newer.has_pending_write(),
+        "lights whose bulbs were all set again by another light do not");
+  test_now += 300; both.loop(); overlap.drain();
+  older.write_state(&older_state); test_now += 300; older.loop(); overlap.fail_burst();
+  check(older.has_pending_write(), "until such a light is changed itself again");
 
   // --- pairing without the app --------------------------------------------------------------------------
   reset(); TestHub pair; pair.initialize(); pair.set_key_hex("41424344");

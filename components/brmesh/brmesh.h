@@ -22,6 +22,13 @@ namespace brmesh {
 
 class BrmeshLight;
 
+// One color of a drift effect, each channel 0..1.
+struct BrmeshDriftColor {
+  float red;
+  float green;
+  float blue;
+};
+
 struct BrmeshLightReport {
   uint16_t address;
   bool state;
@@ -71,8 +78,10 @@ class BrmeshHub : public Component {
   uint32_t get_command_airtime_ms() const;
 
   // owner: opaque tag used to supersede older packets from the same entity (0 = never superseded).
+  // query_after: with query_after_write on, ask the bulb for its state once the command has aired.
   void send_light_state(uint16_t address, bool state, float brightness, float red, float green, float blue,
-                        bool has_rgb, bool has_color_temperature, float color_temperature, uintptr_t owner = 0);
+                        bool has_rgb, bool has_color_temperature, float color_temperature, uintptr_t owner = 0,
+                        bool query_after = true);
   void send_temp_group_light_state(const std::vector<uint16_t> &addresses, bool state, float brightness, float red,
                                    float green, float blue, bool has_rgb, bool has_color_temperature,
                                    float color_temperature, uintptr_t owner = 0);
@@ -83,6 +92,11 @@ class BrmeshHub : public Component {
   void send_group_command(uint16_t type, uint8_t group_id, const std::vector<uint8_t> &command);
   void send_group_on_off(uint16_t type, uint8_t group_id, bool state);
   void send_temp_group_on_off(const std::vector<uint16_t> &addresses, bool state);
+  // Drops the queued packets of one owner and cuts its packet on air short.
+  void cancel_pending(uintptr_t owner) { this->cancel_owner_(owner); }
+  // Tells every other light that controls one of these bulbs that something else has just commanded them.
+  // source: the light that sends the command (nullptr for a button or an action). No addresses: every bulb.
+  void notify_command(const BrmeshLight *source, const std::vector<uint16_t> &addresses);
   void register_light(uint16_t address, BrmeshLight *light);
   void register_group_light(const std::vector<uint16_t> &addresses, BrmeshLight *light);
   void publish_report(const BrmeshLightReport &report);
@@ -380,6 +394,13 @@ class BrmeshLight : public light::LightOutput, public Component {
   void start_mode(const std::vector<uint8_t> &scene, uint8_t jiffies);
   void stop_mode();
   bool is_mode_active() const { return this->mode_active_; }
+  // Called by BrmeshDriftEffect: every bulb holds one of the colors, and about once per interval one bulb
+  // moves to another color. Runs here, with ordinary commands, so it follows the light's brightness.
+  void start_drift(const std::vector<BrmeshDriftColor> &colors, uint32_t interval_ms);
+  void stop_drift();
+  bool is_drift_active() const { return this->drift_active_; }
+  // Called by the hub when another light, a button or an action commands some or all of this light's bulbs.
+  void on_external_command(bool all_bulbs);
 
  protected:
   struct MemberState {
@@ -388,11 +409,33 @@ class BrmeshLight : public light::LightOutput, public Component {
     uint32_t received_ms;
   };
 
+  struct DriftMember {
+    uint16_t address;
+    uint8_t color;
+    uint32_t changed_ms;
+  };
+
   void dispatch_(const light::LightColorValues &values);
   void dispatch_mode_();
   bool mode_active_{false};
   std::vector<uint8_t> mode_scene_;
   uint8_t mode_jiffies_{1};
+  void dispatch_drift_(const light::LightColorValues &values);
+  void drift_step_();
+  void schedule_drift_step_();
+  void cancel_drift_packets_();
+  std::vector<uint16_t> targets_() const;
+  // Packet owner tags of the drift effect: 0 for the single-bulb steps, 1 + n for the group of color n.
+  uintptr_t drift_owner_(size_t slot) const { return reinterpret_cast<uintptr_t>(this) + 1 + slot; }
+  bool drift_active_{false};
+  // Set when something else commanded these bulbs and the effect could not be ended: no steps until this
+  // light is written again.
+  bool drift_paused_{false};
+  bool adopting_external_{false};
+  uint32_t drift_interval_ms_{10000};
+  uint32_t drift_next_step_ms_{0};
+  std::vector<BrmeshDriftColor> drift_colors_;
+  std::vector<DriftMember> drift_members_;
   void publish_values_(const light::LightColorValues &values);
 
   BrmeshHub *parent_{nullptr};
@@ -402,6 +445,8 @@ class BrmeshLight : public light::LightOutput, public Component {
   light::LightState *state_{nullptr};
   bool write_pending_{false};
   bool has_last_write_{false};
+  // Another light, a button or an action has commanded every one of these bulbs since this light's last write.
+  bool superseded_{false};
   uint8_t retry_budget_{0};
   uint32_t last_dispatch_ms_{0};
   uint32_t last_write_ms_{0};
@@ -434,6 +479,35 @@ class BrmeshModeEffect : public light::LightEffect {
  protected:
   std::vector<uint8_t> scene_;
   uint8_t jiffies_{1};
+};
+
+// A second kind of effect, run by the ESP32 instead of the bulbs: every bulb of the light holds one of the
+// listed colors and, one bulb at a time, they slowly change places. It uses ordinary light commands, so
+// unlike the bulb-side modes it keeps the brightness set in Home Assistant.
+class BrmeshDriftEffect : public light::LightEffect {
+ public:
+  static constexpr size_t MAX_COLORS = 8;
+  explicit BrmeshDriftEffect(const char *name) : light::LightEffect(name) {}
+  void add_color(float red, float green, float blue) {
+    if (this->colors_.size() < MAX_COLORS)
+      this->colors_.push_back({red, green, blue});
+  }
+  void set_interval(uint32_t interval_ms) { this->interval_ms_ = interval_ms; }
+  void start() override {
+    auto *output = static_cast<BrmeshLight *>(this->state_->get_output());
+    if (output != nullptr)
+      output->start_drift(this->colors_, this->interval_ms_);
+  }
+  void stop() override {
+    auto *output = static_cast<BrmeshLight *>(this->state_->get_output());
+    if (output != nullptr)
+      output->stop_drift();
+  }
+  void apply() override {}
+
+ protected:
+  std::vector<BrmeshDriftColor> colors_;
+  uint32_t interval_ms_{10000};
 };
 
 template<typename... Ts> class BrmeshSendRawAction : public Action<Ts...> {

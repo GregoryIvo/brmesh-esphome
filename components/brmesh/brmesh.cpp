@@ -18,6 +18,18 @@ namespace brmesh {
 static const char *const TAG = "brmesh";
 static const char *const COMPONENT_VERSION = "2026-09-16 continuous-airtime";
 
+// Newer ESPHome has LightState::set_external_state(), which takes over a state seen elsewhere and ends a
+// running effect without writing to the output. Older ESPHome has no such call, and the second overload
+// is chosen there.
+template<typename T>
+static auto end_effect_without_write(T *state, const light::LightColorValues &values, int)
+    -> decltype(state->set_external_state(values), bool()) {
+  return state->set_external_state(values);
+}
+template<typename T> static bool end_effect_without_write(T *, const light::LightColorValues &, long) {
+  return false;
+}
+
 void BrmeshHub::setup() {
 #ifdef USE_ESP32
   this->pref_ = global_preferences->make_preference<StoredDevices>(fnv1_hash("brmesh_devices"), true);
@@ -182,7 +194,7 @@ void BrmeshHub::set_key_hex(const std::string &key) {
 
 void BrmeshHub::send_light_state(uint16_t address, bool state, float brightness, float red, float green, float blue,
                                  bool has_rgb, bool has_color_temperature, float color_temperature,
-                                 uintptr_t owner) {
+                                 uintptr_t owner, bool query_after) {
   const uint8_t high = address >> 8;
   const uint8_t level = state ? scale_brightness_(brightness) : 0;
 
@@ -198,7 +210,7 @@ void BrmeshHub::send_light_state(uint16_t address, bool state, float brightness,
   auto payload = BrmeshProtocol::build_light_payload(address, state, level, scale_color_(red), scale_color_(green),
                                                      scale_color_(blue), has_rgb, has_color_temperature, cold, warm);
   std::function<void()> after_write;
-  if (this->query_after_write_)
+  if (this->query_after_write_ && query_after)
     after_write = [this, address]() { this->query_state(address); };
   this->send_command_(5, payload.data(), payload.size(), this->key_.data(), true, high, 0,
                       this->get_command_airtime_ms(), 3, owner, after_write, address > 256);
@@ -264,6 +276,8 @@ void BrmeshHub::send_temp_group_scene_control(const std::vector<uint16_t> &addre
 }
 
 void BrmeshHub::send_group_command(uint16_t type, uint8_t group_id, const std::vector<uint8_t> &command) {
+  // Which bulbs belong to a stored group is not known here.
+  this->notify_command(nullptr, {});
   auto payload = BrmeshProtocol::build_group_control_payload(type, group_id, command);
   this->send_inner_payload_(payload.data(), payload.size(), 0);
 }
@@ -276,6 +290,7 @@ void BrmeshHub::send_group_on_off(uint16_t type, uint8_t group_id, bool state) {
 void BrmeshHub::send_temp_group_on_off(const std::vector<uint16_t> &addresses, bool state) {
   if (addresses.empty())
     return;
+  this->notify_command(nullptr, addresses);
   this->publish_group_on_off_(addresses, state);
   this->refresh_all_group_(addresses, 3, 0);
 
@@ -316,6 +331,24 @@ void BrmeshHub::register_group_light(const std::vector<uint16_t> &addresses, Brm
   }
   this->group_lights_.push_back({sorted, hash, light});
   this->boot_work_scheduled_ = false;
+}
+
+void BrmeshHub::notify_command(const BrmeshLight *source, const std::vector<uint16_t> &addresses) {
+  auto commanded = [&addresses](uint16_t address) {
+    return addresses.empty() || std::find(addresses.begin(), addresses.end(), address) != addresses.end();
+  };
+  for (auto &registered_light : this->lights_) {
+    if (registered_light.light != nullptr && registered_light.light != source &&
+        commanded(registered_light.address))
+      registered_light.light->on_external_command(true);
+  }
+  for (auto &group : this->group_lights_) {
+    if (group.light == nullptr || group.light == source)
+      continue;
+    const auto hit = std::count_if(group.addresses.begin(), group.addresses.end(), commanded);
+    if (hit > 0)
+      group.light->on_external_command(static_cast<size_t>(hit) == group.addresses.size());
+  }
 }
 
 void BrmeshHub::publish_report(const BrmeshLightReport &report) {
@@ -377,6 +410,7 @@ void BrmeshHub::send_raw_payload(const std::vector<uint8_t> &payload, uint8_t se
     ESP_LOGW(TAG, "Ignoring raw payload with invalid length: %u", payload.size());
     return;
   }
+  this->notify_command(nullptr, {});
   this->send_inner_payload_(payload.data(), payload.size(), 0, sequence);
 }
 
@@ -386,6 +420,7 @@ void BrmeshHub::send_raw_payload_hex(const std::string &payload_hex, uint8_t seq
 
 void BrmeshHub::send_scene(uint8_t scene) {
   const uint8_t payload[] = {0xB2, scene, 0x00, 0x00, 0x00, 0x00};
+  this->notify_command(nullptr, {});
   this->send_inner_payload_(payload, sizeof(payload));
 }
 
@@ -1301,19 +1336,37 @@ void BrmeshLight::write_state(light::LightState *state) {
   this->pending_values_ = state->current_values;
   this->last_values_ = this->pending_values_;
   this->has_last_write_ = true;
+  this->superseded_ = false;
   this->retry_budget_ = 1;
   this->write_pending_ = true;
 }
 
 void BrmeshLight::loop() {
-  if (!this->write_pending_ || this->parent_ == nullptr || !this->parent_->is_ready())
+  if (this->parent_ == nullptr || !this->parent_->is_ready())
     return;
-  // Rate limit like BLEFastconHelper's 100 ms throttle, but keep (not drop) the newest value.
   const uint32_t now = millis();
+  if (!this->write_pending_) {
+    // Drift effect: about once per interval one bulb changes color, and only while nothing else is on air,
+    // so a step never delays a command.
+    if (this->drift_active_ && !this->drift_paused_ && this->has_last_write_ &&
+        this->last_values_.get_state() > 0.0f && static_cast<int32_t>(now - this->drift_next_step_ms_) >= 0 &&
+        !this->parent_->is_transmitting()) {
+      this->drift_step_();
+      this->schedule_drift_step_();
+    }
+    return;
+  }
+  // Rate limit like BLEFastconHelper's 100 ms throttle, but keep (not drop) the newest value.
   if (this->last_dispatch_ms_ != 0 && now - this->last_dispatch_ms_ < MIN_DISPATCH_INTERVAL_MS)
     return;
   this->last_dispatch_ms_ = now;
   this->write_pending_ = false;
+  if (this->drift_active_) {
+    // This light's own change: the effect carries on, with the new brightness.
+    this->drift_paused_ = false;
+    this->dispatch_drift_(this->pending_values_);
+    return;
+  }
   this->dispatch_(this->pending_values_);
   // A normal command ends the bulb-side animation; while an effect is selected, re-arm it right after so
   // a brightness change from Home Assistant does not silently stop the mode.
@@ -1348,6 +1401,7 @@ void BrmeshLight::stop_mode() {
 void BrmeshLight::dispatch_mode_() {
   if (this->parent_ == nullptr || this->mode_scene_.empty())
     return;
+  this->parent_->notify_command(this, this->targets_());
   // Owner 0 on purpose: the mode packet must queue behind (not cancel) the normal write just dispatched.
   if (!this->addresses_.empty())
     this->parent_->send_temp_group_scene_control(this->addresses_, this->mode_jiffies_, this->mode_scene_, 0);
@@ -1369,6 +1423,9 @@ void BrmeshLight::dispatch_(const light::LightColorValues &values) {
   const bool has_rgb = color_mode == light::ColorMode::RGB;
   const bool has_color_temperature = this->supports_cold_warm_ && color_mode == light::ColorMode::COLOR_TEMPERATURE;
   const uintptr_t owner = reinterpret_cast<uintptr_t>(this);
+  // Whatever a drift effect of this light still has queued is older than this command.
+  this->cancel_drift_packets_();
+  this->parent_->notify_command(this, this->targets_());
   if (!this->addresses_.empty()) {
     this->parent_->send_temp_group_light_state(this->addresses_, binary, brightness, red, green, blue, has_rgb,
                                               has_color_temperature, color_temperature, owner);
@@ -1378,8 +1435,171 @@ void BrmeshLight::dispatch_(const light::LightColorValues &values) {
   }
 }
 
+std::vector<uint16_t> BrmeshLight::targets_() const {
+  if (!this->addresses_.empty())
+    return this->addresses_;
+  return {this->address_};
+}
+
+void BrmeshLight::start_drift(const std::vector<BrmeshDriftColor> &colors, uint32_t interval_ms) {
+  this->drift_colors_ = colors;
+  this->drift_interval_ms_ = interval_ms;
+  // Every bulb starts on the first color, so a light that already shows it changes nothing at the start.
+  this->drift_members_.clear();
+  const uint32_t now = millis();
+  for (uint16_t address : this->targets_())
+    this->drift_members_.push_back({address, 0, now});
+  this->drift_active_ = true;
+  this->drift_paused_ = false;
+  // ESPHome writes the light state right after starting an effect; ask for the write anyway, so the bulbs
+  // get their colors even where it does not.
+  if (this->has_last_write_) {
+    this->pending_values_ = this->last_values_;
+    this->write_pending_ = true;
+  }
+  this->schedule_drift_step_();
+}
+
+void BrmeshLight::stop_drift() {
+  if (!this->drift_active_)
+    return;
+  this->drift_active_ = false;
+  this->drift_paused_ = false;
+  this->cancel_drift_packets_();
+  // Something else has just set these bulbs (on_external_command): they are right as they are.
+  if (this->adopting_external_)
+    return;
+  // ESPHome writes the light state after stopping an effect; make sure that happens even if the values
+  // did not change, so every bulb goes back to the light's own color.
+  if (this->has_last_write_) {
+    this->pending_values_ = this->last_values_;
+    this->write_pending_ = true;
+  }
+}
+
+void BrmeshLight::cancel_drift_packets_() {
+  if (this->parent_ == nullptr || this->drift_colors_.empty())
+    return;
+  for (size_t slot = 0; slot <= this->drift_colors_.size(); slot++)
+    this->parent_->cancel_pending(this->drift_owner_(slot));
+}
+
+void BrmeshLight::schedule_drift_step_() {
+  // 60 to 140 % of the interval, so that several lights running the effect do not fall into step.
+  const uint32_t spread = this->drift_interval_ms_ / 5 * 4;
+  uint32_t wait = this->drift_interval_ms_ - spread / 2;
+  if (spread > 0)
+    wait += random_uint32() % (spread + 1);
+  this->drift_next_step_ms_ = millis() + wait;
+}
+
+void BrmeshLight::dispatch_drift_(const light::LightColorValues &values) {
+  if (values.get_state() <= 0.0f || this->drift_colors_.empty() || this->drift_members_.empty()) {
+    this->dispatch_(values);  // off is the same command for every bulb
+    return;
+  }
+  // During a transition state is fractional, as in dispatch_().
+  const float brightness = values.get_state() * values.get_brightness();
+  // Older packets of this light, whichever kind, are superseded by this command.
+  this->parent_->cancel_pending(reinterpret_cast<uintptr_t>(this));
+  this->cancel_drift_packets_();
+  this->parent_->notify_command(this, this->targets_());
+  // One group command per color: the bulbs holding it get that color at the light's brightness.
+  for (size_t index = 0; index < this->drift_colors_.size(); index++) {
+    std::vector<uint16_t> holders;
+    for (const auto &member : this->drift_members_) {
+      if (member.color == index)
+        holders.push_back(member.address);
+    }
+    if (holders.empty())
+      continue;
+    const auto &color = this->drift_colors_[index];
+    const uintptr_t owner = this->drift_owner_(1 + index);
+    if (!this->addresses_.empty()) {
+      this->parent_->send_temp_group_light_state(holders, true, brightness, color.red, color.green, color.blue, true,
+                                                false, 0.0f, owner);
+    } else {
+      this->parent_->send_light_state(holders.front(), true, brightness, color.red, color.green, color.blue, true,
+                                     false, 0.0f, owner);
+    }
+  }
+  // Let the new state settle for a full interval before the next bulb changes.
+  this->schedule_drift_step_();
+}
+
+void BrmeshLight::drift_step_() {
+  const size_t colors = this->drift_colors_.size();
+  if (colors < 2 || this->drift_members_.empty())
+    return;
+  std::vector<uint16_t> counts(colors, 0);
+  for (const auto &member : this->drift_members_)
+    counts[member.color]++;
+  // A bulb leaves the most common color for the least common other one, which keeps the mix even. Ties
+  // are broken at random.
+  size_t from = random_uint32() % colors;
+  for (size_t i = 0, index = from; i < colors; i++, index = (index + 1) % colors) {
+    if (counts[index] > counts[from])
+      from = index;
+  }
+  size_t to = (from + 1 + random_uint32() % (colors - 1)) % colors;
+  for (size_t i = 0, index = to; i < colors; i++, index = (index + 1) % colors) {
+    if (index != from && counts[index] < counts[to])
+      to = index;
+  }
+  // Of the bulbs on that color, take one from the half that has held it longest, so every bulb gets its
+  // turn and none flips back and forth.
+  const uint32_t now = millis();
+  std::vector<uint32_t> ages;
+  for (const auto &member : this->drift_members_) {
+    if (member.color == from)
+      ages.push_back(now - member.changed_ms);
+  }
+  if (ages.empty())
+    return;
+  std::sort(ages.begin(), ages.end(), [](uint32_t a, uint32_t b) { return a > b; });
+  const uint32_t oldest_half = ages[(ages.size() - 1) / 2];
+  std::vector<DriftMember *> candidates;
+  for (auto &member : this->drift_members_) {
+    if (member.color == from && now - member.changed_ms >= oldest_half)
+      candidates.push_back(&member);
+  }
+  DriftMember &member = *candidates[random_uint32() % candidates.size()];
+  member.color = static_cast<uint8_t>(to);
+  member.changed_ms = now;
+
+  const auto &color = this->drift_colors_[to];
+  const float brightness = this->last_values_.get_state() * this->last_values_.get_brightness();
+  ESP_LOGD(TAG, "BRmesh drift: addr=%u to color %u", member.address, static_cast<unsigned>(to));
+  // One ordinary command to that bulb alone. No state query: the reply would only say what was just sent,
+  // and the effect does not use it.
+  this->parent_->send_light_state(member.address, true, brightness, color.red, color.green, color.blue, true, false,
+                                 0.0f, this->drift_owner_(0), false);
+}
+
+void BrmeshLight::on_external_command(bool all_bulbs) {
+  // With every bulb commanded again, this light's last write is no longer anyone's newest wish, and it
+  // must not be re-sent after a dropped burst. If only some were, the others still depend on it.
+  if (all_bulbs)
+    this->superseded_ = true;
+  if (!this->drift_active_)
+    return;
+  // The other command is the newest wish for these bulbs: stop changing them and give up the airtime.
+  this->drift_paused_ = true;
+  this->write_pending_ = false;
+  this->cancel_drift_packets_();
+  if (this->state_ == nullptr)
+    return;
+  // Where ESPHome can end an effect without a write, the effect ends here and Home Assistant shows "None".
+  // Otherwise it stays selected, sends nothing, and carries on with this light's next own change.
+  ESP_LOGD(TAG, "BRmesh drift: another command took over these bulbs");
+  const auto values = this->state_->remote_values;
+  this->adopting_external_ = true;
+  end_effect_without_write(this->state_, values, 0);
+  this->adopting_external_ = false;
+}
+
 void BrmeshLight::on_transmit_dropped(bool after_ble_reset) {
-  if (!this->has_last_write_ || this->write_pending_)
+  if (!this->has_last_write_ || this->write_pending_ || this->superseded_)
     return;
   // One retry per user request, plus one more attempt once the BLE stack has been restarted.
   if (this->retry_budget_ == 0 && !after_ble_reset) {
@@ -1465,6 +1685,11 @@ void BrmeshLight::apply_report(const BrmeshLightReport &report) {
       brightness = latest_on->report.brightness;
     }
   }
+
+  // While the drift effect runs, every bulb shows its own color and each one is sent its state again when
+  // its turn comes, so one bulb's reply says nothing about the light as a whole.
+  if (this->drift_active_ && !this->drift_paused_)
+    return;
 
   values.set_state(on ? 1.0f : 0.0f);
   if (on && brightness > 0)

@@ -106,6 +106,22 @@ expect_file_contains "built-in modes are added through the light's effects list"
   "components/brmesh/light.py" \
   "    add_builtin_effects,"
 
+expect_file_contains "drift effect is registered as a light effect" \
+  "components/brmesh/light.py" \
+  '    "brmesh_drift",'
+
+expect_file_contains "drift steps are sent without a state query" \
+  "components/brmesh/brmesh.cpp" \
+  "0.0f, this->drift_owner_(0), false);"
+
+# Ending a drift because something else commanded the bulbs must not send this light's own state.
+if sed -n '/void BrmeshLight::on_external_command/,/^}/p' "components/brmesh/brmesh.cpp" | grep -n "perform(\|make_call("; then
+  printf 'FAIL an external command should not make this light perform a LightCall\n'
+  failures=$((failures + 1))
+else
+  printf 'PASS an external command ends a drift without a LightCall\n'
+fi
+
 # LightState::add_effects() is ESPHome's own codegen call; its signature changes between ESPHome releases.
 if grep -n "\.add_effects(" "components/brmesh/light.py"; then
   printf 'FAIL light.py should not call LightState::add_effects() directly\n'

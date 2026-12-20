@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-20
+- New effect `brmesh_drift`: every bulb of a light holds one of the listed colors and, about once per
+  `interval`, one bulb moves to another color. The ESP32 runs it with ordinary commands (one group command per
+  color at the start and on a brightness change, then one direct command per change, no state query), so it
+  keeps the brightness set in Home Assistant, which the bulb-side modes cannot.
+- Entities that share bulbs: a command from another entity, a button or an action ends a running drift on the
+  bulbs it covers, and after a dropped burst only the entity that commanded the bulbs last re-sends its state.
+  Before, every entity re-sent its last state, so an older one could overwrite a newer one.
+
 ## 2026-12-19
 - ESPHome 2026.12 compatibility: the 21 built-in modes are now added through the light's `effects:` list
   instead of calling `LightState::add_effects()` directly, which no longer compiles (`'class
