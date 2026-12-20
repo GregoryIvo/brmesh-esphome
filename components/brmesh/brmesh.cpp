@@ -1347,9 +1347,17 @@ void BrmeshLight::loop() {
   if (!this->write_pending_) {
     // Drift effect: about once per interval one bulb changes color, and only while nothing else is on air,
     // so a step never delays a command.
-    if (this->drift_active_ && !this->drift_paused_ && this->has_last_write_ &&
-        this->last_values_.get_state() > 0.0f && static_cast<int32_t>(now - this->drift_next_step_ms_) >= 0 &&
-        !this->parent_->is_transmitting()) {
+    if (!this->drift_active_ || this->drift_paused_ || this->parent_->is_transmitting())
+      return;
+    if (this->drift_settling_) {
+      // The colors have just been sent to every bulb. The wait for the next step starts now that they
+      // have left the air, not when they were queued.
+      this->drift_settling_ = false;
+      this->schedule_drift_step_();
+      return;
+    }
+    if (this->has_last_write_ && this->last_values_.get_state() > 0.0f &&
+        static_cast<int32_t>(now - this->drift_next_step_ms_) >= 0) {
       this->drift_step_();
       this->schedule_drift_step_();
     }
@@ -1472,13 +1480,12 @@ void BrmeshLight::start_drift(const std::vector<BrmeshDriftColor> &colors, uint3
   this->drift_active_ = true;
   this->drift_paused_ = false;
   // ESPHome writes the light state right after starting an effect; ask for the write anyway, so the bulbs
-  // get their colors even where it does not.
+  // get their colors even where it does not. No bulb changes before that write (see loop()).
   if (this->has_last_write_) {
     this->pending_values_ = this->last_values_;
     this->resend_ = false;
     this->write_pending_ = true;
   }
-  this->schedule_drift_step_();
 }
 
 void BrmeshLight::stop_drift() {
@@ -1546,8 +1553,8 @@ void BrmeshLight::dispatch_drift_(const light::LightColorValues &values) {
                                      false, 0.0f, owner);
     }
   }
-  // Let the new state settle for a full interval before the next bulb changes.
-  this->schedule_drift_step_();
+  // Let the new state settle for a full interval before the next bulb changes (see loop()).
+  this->drift_settling_ = true;
 }
 
 void BrmeshLight::drift_step_() {
@@ -1602,16 +1609,19 @@ void BrmeshLight::drift_step_() {
 void BrmeshLight::on_external_command(const std::vector<uint16_t> &addresses) {
   // For these bulbs this light's last write is no longer the newest wish, so a re-send after a dropped
   // burst must leave them out. No addresses means every bulb.
-  if (addresses.empty()) {
-    this->current_.clear();
-  } else {
-    this->current_.erase(std::remove_if(this->current_.begin(), this->current_.end(),
-                                        [&addresses](uint16_t address) {
-                                          return std::find(addresses.begin(), addresses.end(), address) !=
-                                                 addresses.end();
-                                        }),
-                         this->current_.end());
-  }
+  auto commanded = [&addresses](uint16_t address) {
+    return addresses.empty() || std::find(addresses.begin(), addresses.end(), address) != addresses.end();
+  };
+  this->current_.erase(std::remove_if(this->current_.begin(), this->current_.end(), commanded),
+                       this->current_.end());
+  // A reply kept from before this command says nothing about these bulbs now. Without this an entity
+  // stayed "on" after another entity had switched its bulbs off, until every one of them had answered a
+  // later query.
+  this->members_.erase(std::remove_if(this->members_.begin(), this->members_.end(),
+                                      [&commanded](const MemberState &member) {
+                                        return commanded(member.address);
+                                      }),
+                       this->members_.end());
   if (!this->drift_active_)
     return;
   // The other command is the newest wish for these bulbs: stop changing them and give up the airtime.

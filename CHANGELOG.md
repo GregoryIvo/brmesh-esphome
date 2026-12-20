@@ -9,6 +9,9 @@
   light whose bulbs it covers. After a dropped burst an entity re-sends its state only to the bulbs that
   nothing else has commanded since. Before, every entity re-sent its last state to all of its bulbs, so an
   older state could overwrite a newer one.
+- Entities that share bulbs: an entity drops the replies it kept from before another entity's command to
+  the same bulbs. Before, it went on counting them, so it could show "on" for many minutes after another
+  entity had switched its bulbs off, until every bulb had answered a later query.
 
 ## 2026-12-19
 - ESPHome 2026.12 compatibility: the 21 built-in modes are now added through the light's `effects:` list

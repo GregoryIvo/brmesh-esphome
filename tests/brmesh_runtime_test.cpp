@@ -317,14 +317,15 @@ int main() {
   half_state.effect = &drifting; drifting.start();
   check(half.is_drift_active() && half.has_pending_write(), "starting the drift asks for a write of the colors");
   test_now += 300; half.loop();
-  uint32_t dispatched = test_now;
   check(drift.queued() == 2 && members_of(drift.payload(0)) == std::vector<uint16_t>{1, 3, 5, 7} &&
             drift.payload(1) == group_rgb(25, 255, 0),
         "every bulb starts on the first color, at the light's brightness");
-  drift.drain();
-  test_now = dispatched + 5999; half.loop();
+  test_now += 20000; half.loop(); drift.drain(); half.loop();
+  uint32_t settled = test_now;
+  check(drift.queued() == 0, "the wait for the first step starts when the colors have left the air");
+  test_now = settled + 5999; half.loop();
   check(drift.queued() == 0, "no bulb changes before 60 % of the interval has passed");
-  test_now = dispatched + 14001; drift.enqueue(9, 500); half.loop();
+  test_now = settled + 14001; drift.enqueue(9, 500); half.loop();
   check(drift.queued() == 1, "a step waits while anything else is on air");
   drift.drain(); half.loop();
   check(drift.queued() == 1 && drift.payload(0)[0] == 0x72, "a step is one direct command, with no membership packet");
@@ -346,8 +347,9 @@ int main() {
   half_state.current_values.set_brightness(0.6f); half_state.remote_values = half_state.current_values; half.write_state(&half_state); test_now += 300; half.loop();
   check(drift.queued() == 4 && drift.payload(1) == group_rgb(76, 255, 0) && drift.payload(3) == group_rgb(76, 0, 255),
         "a newer brightness replaces the queued commands of the older one");
-  dispatched = test_now; drift.drain();
-  test_now = dispatched + 5999; half.loop();
+  test_now += 20000; half.loop(); drift.drain(); half.loop(); settled = test_now;
+  check(drift.queued() == 0, "after a brightness change the wait starts again when the colors have left the air");
+  test_now = settled + 5999; half.loop();
   check(drift.queued() == 0, "a brightness change is followed by a full interval without a step");
 
   // One step per call, each well past the longest wait.
@@ -420,7 +422,7 @@ int main() {
   check(half_state.published == published_while_drifting && half_state.remote_values.get_red() == 1.0f,
         "one bulb's color is not taken for the color of a drifting light");
 
-  test_now += 14001; half.loop();
+  half.loop(); test_now += 14001; half.loop();
   check(drift.queued() == 1, "a step is queued");
   half_state.effect = nullptr; drifting.stop();
   check(drift.queued() == 0, "stopping the drift drops its queued step at once");
@@ -441,7 +443,7 @@ int main() {
   bulb9.write_state(&bulb9_state); bulb9.loop();
   check(lone.queued() == 1 && lone.payload(0)[0] == 0x72 && lone.payload(0)[1] == 9 && lone.payload(0)[4] == 255,
         "a single-bulb light starts its drift with one direct command");
-  lone.drain(); test_now += 5601; bulb9.loop();
+  lone.drain(); bulb9.loop(); test_now += 5601; bulb9.loop();
   check(lone.queued() == 1 && lone.payload(0)[1] == 9 && lone.payload(0)[4] == 0, "and then moves on to another color");
 
   // --- overlapping lights and retries ----------------------------------------------------------------------
@@ -482,6 +484,22 @@ int main() {
   check(overlap.queued() == 4 && members_of(overlap.payload(0)) == std::vector<uint16_t>{1} &&
             members_of(overlap.payload(2)) == std::vector<uint16_t>({2, 3}),
         "and the shared bulb is re-sent by the light that commanded it last");
+
+  // Replies kept from before another light's command are not counted any more.
+  reset(); TestHub stale; stale.initialize(); BrmeshLight front; light::LightState front_state;
+  front.set_parent(&stale); front.set_addresses({1, 2}); front.setup_state(&front_state);
+  BrmeshLight house; light::LightState house_state; house.set_parent(&stale); house.set_addresses({1, 2, 3});
+  house.setup_state(&house_state);
+  front.write_state(&front_state); front.loop(); stale.drain();
+  stale.publish_report({1, true, 60, false, 0, 0, 0, false, 0, 0});
+  stale.publish_report({2, true, 60, false, 0, 0, 0, false, 0, 0});
+  check(front_state.remote_values.get_state() == 1.0f, "a group light is on while its bulbs say so");
+  house_state.current_values.set_state(0.0f); house.write_state(&house_state); house.loop(); stale.drain();
+  const unsigned front_published = front_state.published;
+  check(front_state.remote_values.get_state() == 1.0f, "another light's command alone changes nothing yet");
+  stale.publish_report({1, false, 0, false, 0, 0, 0, false, 0, 0});
+  check(front_state.remote_values.get_state() == 0.0f && front_state.published == front_published + 1,
+        "the first reply after another light's command decides, not the older reply of a bulb that is silent");
 
   // A single bulb whose re-send is still waiting when a group light commands it: the re-send is dropped.
   reset(); TestHub late; late.initialize(); BrmeshLight single_bulb; light::LightState single_bulb_state;

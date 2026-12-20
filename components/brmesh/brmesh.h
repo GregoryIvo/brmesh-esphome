@@ -434,6 +434,8 @@ class BrmeshLight : public light::LightOutput, public Component {
   // light is written again.
   bool drift_paused_{false};
   bool adopting_external_{false};
+  // The colors were sent to every bulb and the wait for the next step has not started yet.
+  bool drift_settling_{false};
   uint32_t drift_interval_ms_{10000};
   uint32_t drift_next_step_ms_{0};
   std::vector<BrmeshDriftColor> drift_colors_;
