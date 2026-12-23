@@ -54,6 +54,12 @@ class BrmeshHub : public Component {
   void set_command_interval(uint32_t interval_ms) { this->command_interval_ms_ = interval_ms; }
   // Total continuous advertising time for one control packet. 0 = redundancy * command_interval.
   void set_command_airtime(uint32_t airtime_ms) { this->command_airtime_ms_ = airtime_ms; }
+  // Interval of every drift effect that does not set its own. Can be changed at any time: a running effect
+  // takes the new value over at once.
+  void set_drift_interval(uint32_t interval_ms) {
+    this->drift_interval_ms_ = interval_ms < MIN_DRIFT_INTERVAL_MS ? MIN_DRIFT_INTERVAL_MS : interval_ms;
+  }
+  uint32_t get_drift_interval_ms() const { return this->drift_interval_ms_; }
   void set_group_refresh_interval(uint32_t interval_ms) { this->group_refresh_interval_ms_ = interval_ms; }
   void set_query_after_write(bool query_after_write) { this->query_after_write_ = query_after_write; }
   void set_query_redundancy(uint8_t query_redundancy) { this->query_redundancy_ = query_redundancy; }
@@ -79,9 +85,10 @@ class BrmeshHub : public Component {
 
   // owner: opaque tag used to supersede older packets from the same entity (0 = never superseded).
   // query_after: with query_after_write on, ask the bulb for its state once the command has aired.
+  // airtime_ms: 0 = the command airtime.
   void send_light_state(uint16_t address, bool state, float brightness, float red, float green, float blue,
                         bool has_rgb, bool has_color_temperature, float color_temperature, uintptr_t owner = 0,
-                        bool query_after = true);
+                        bool query_after = true, uint32_t airtime_ms = 0);
   void send_temp_group_light_state(const std::vector<uint16_t> &addresses, bool state, float brightness, float red,
                                    float green, float blue, bool has_rgb, bool has_color_temperature,
                                    float color_temperature, uintptr_t owner = 0);
@@ -193,11 +200,13 @@ class BrmeshHub : public Component {
   static constexpr uint32_t MEMBERSHIP_AIRTIME_MS = 450;
   // BLEFastconHelper.queryDeviceStatusWithAddrs(addrs, 300, ...): one 300 ms advertisement per window.
   static constexpr uint32_t QUERY_AIRTIME_MS = 300;
+  static constexpr uint32_t MIN_DRIFT_INTERVAL_MS = 500;
 
   std::array<uint8_t, 4> key_{{0xA1, 0xA2, 0xA3, 0xA4}};
   uint8_t redundancy_{5};
   uint32_t command_interval_ms_{300};
   uint32_t command_airtime_ms_{0};
+  uint32_t drift_interval_ms_{10000};
   uint32_t group_refresh_interval_ms_{0};
   bool query_after_write_{false};
   uint8_t query_redundancy_{1};
@@ -396,6 +405,7 @@ class BrmeshLight : public light::LightOutput, public Component {
   bool is_mode_active() const { return this->mode_active_; }
   // Called by BrmeshDriftEffect: every bulb holds one of the colors, and about once per interval one bulb
   // moves to another color. Runs here, with ordinary commands, so it follows the light's brightness.
+  // interval_ms: 0 = the hub's drift interval, also when that changes later.
   void start_drift(const std::vector<BrmeshDriftColor> &colors, uint32_t interval_ms);
   void stop_drift();
   bool is_drift_active() const { return this->drift_active_; }
@@ -424,6 +434,8 @@ class BrmeshLight : public light::LightOutput, public Component {
   void dispatch_drift_(const light::LightColorValues &values);
   void drift_step_();
   void schedule_drift_step_();
+  uint32_t get_drift_interval_() const;
+  uint32_t get_drift_step_airtime_() const;
   void cancel_drift_packets_();
   std::vector<uint16_t> targets_() const;
   void claim_bulbs_();
@@ -436,7 +448,8 @@ class BrmeshLight : public light::LightOutput, public Component {
   bool adopting_external_{false};
   // The colors were sent to every bulb and the wait for the next step has not started yet.
   bool drift_settling_{false};
-  uint32_t drift_interval_ms_{10000};
+  uint32_t drift_interval_ms_{0};  // 0 = the hub's
+  uint32_t drift_scheduled_interval_ms_{0};  // the interval drift_next_step_ms_ was worked out from
   uint32_t drift_next_step_ms_{0};
   std::vector<BrmeshDriftColor> drift_colors_;
   std::vector<DriftMember> drift_members_;
@@ -514,7 +527,7 @@ class BrmeshDriftEffect : public light::LightEffect {
 
  protected:
   std::vector<BrmeshDriftColor> colors_;
-  uint32_t interval_ms_{10000};
+  uint32_t interval_ms_{0};  // 0 = the hub's drift interval
 };
 
 template<typename... Ts> class BrmeshSendRawAction : public Action<Ts...> {

@@ -166,9 +166,10 @@ def drift_color(value):
             cv.ensure_list(drift_color), cv.Length(min=2, max=DRIFT_MAX_COLORS)
         ),
         # Roughly how often one bulb of the light changes color. Each change is one command on air.
-        cv.Optional(CONF_INTERVAL, default="10s"): cv.All(
+        # Without it the effect follows the hub's drift_interval, which can be changed while it runs.
+        cv.Optional(CONF_INTERVAL): cv.All(
             cv.positive_time_period_milliseconds,
-            cv.Range(min=cv.TimePeriod(seconds=3), max=cv.TimePeriod(hours=1)),
+            cv.Range(min=cv.TimePeriod(milliseconds=500), max=cv.TimePeriod(hours=1)),
         ),
     },
 )
@@ -176,7 +177,8 @@ async def brmesh_drift_effect_to_code(config, effect_id):
     var = cg.new_Pvariable(effect_id, config[CONF_NAME])
     for color in config[CONF_COLORS]:
         cg.add(var.add_color(color[CONF_RED], color[CONF_GREEN], color[CONF_BLUE]))
-    cg.add(var.set_interval(config[CONF_INTERVAL]))
+    if CONF_INTERVAL in config:
+        cg.add(var.set_interval(config[CONF_INTERVAL]))
     return var
 
 

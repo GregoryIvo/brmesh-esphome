@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-22
+- `brmesh_drift` speed can be changed at runtime: effects without their own `interval` follow the hub's new
+  `drift_interval` (`set_drift_interval()` from a lambda), and a running effect takes a new value over at once.
+- `brmesh_drift` intervals down to 500 ms (was 3 s). A change is on air for at most 40 % of the interval.
+
 ## 2026-12-20
 - New effect `brmesh_drift`: every bulb of a light holds one of the listed colors and, about once per
   `interval`, one bulb moves to another color. The ESP32 runs it with ordinary commands (one group command per

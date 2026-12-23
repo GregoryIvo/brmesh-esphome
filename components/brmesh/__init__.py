@@ -33,6 +33,7 @@ CONF_STATE_POLL_INTERVAL = "state_poll_interval"
 CONF_STATE_TIMEOUT = "state_timeout"
 CONF_ALL_GROUP_REFRESH_ON_BOOT = "all_group_refresh_on_boot"
 CONF_COMMAND_AIRTIME = "command_airtime"
+CONF_DRIFT_INTERVAL = "drift_interval"
 CONF_GROUP_REFRESH_INTERVAL = "group_refresh_interval"
 CONF_LISTEN = "listen"
 CONF_RECOVER_BLE = "recover_ble"
@@ -84,6 +85,12 @@ CONFIG_SCHEMA = cv.Schema(
         # How long each control packet stays on air. The BRmesh app uses 3 s; 1.5 s is a good balance
         # between reliability and responsiveness. Overrides redundancy * command_interval when set.
         cv.Optional(CONF_COMMAND_AIRTIME): cv.positive_time_period_milliseconds,
+        # Interval of the brmesh_drift effects that do not set their own. set_drift_interval() changes it at
+        # runtime, for example from a template number.
+        cv.Optional(CONF_DRIFT_INTERVAL, default="10s"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=cv.TimePeriod(milliseconds=500), max=cv.TimePeriod(hours=1)),
+        ),
         # Legacy knobs: airtime = redundancy * command_interval (defaults give 1.5 s).
         cv.Optional(CONF_REDUNDANCY, default=5): cv.int_range(min=1, max=20),
         cv.Optional(CONF_COMMAND_INTERVAL, default="300ms"): cv.positive_time_period_milliseconds,
@@ -127,6 +134,7 @@ async def to_code(config):
     cg.add(var.set_all_group_refresh_on_boot(config[CONF_ALL_GROUP_REFRESH_ON_BOOT]))
     if CONF_COMMAND_AIRTIME in config:
         cg.add(var.set_command_airtime(config[CONF_COMMAND_AIRTIME]))
+    cg.add(var.set_drift_interval(config[CONF_DRIFT_INTERVAL]))
     cg.add(var.set_group_refresh_interval(config[CONF_GROUP_REFRESH_INTERVAL]))
     cg.add(var.set_listen(config[CONF_LISTEN]))
     cg.add(var.set_recover_ble(config[CONF_RECOVER_BLE]))

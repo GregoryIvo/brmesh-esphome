@@ -192,8 +192,30 @@ light:
       - brmesh_drift:
           name: Red and green drift
           colors: [red, green]      # 2 to 8 colors
-          interval: 10s             # the default; 3s to 1h
+          interval: 10s             # optional; 500ms to 1h
 ```
+
+An effect without `interval` follows the hub's `drift_interval` (10s by default), which can be changed while
+the effect runs. For a speed slider in Home Assistant:
+
+```yaml
+number:
+  - platform: template
+    name: Color Change Interval
+    unit_of_measurement: s
+    min_value: 0.5
+    max_value: 30
+    step: 0.5
+    initial_value: 5
+    restore_value: true
+    optimistic: true
+    on_value:
+      - lambda: id(brmesh_hub).set_drift_interval(static_cast<uint32_t>(x * 1000));
+```
+
+The interval counts per light: two lights that run the effect together change a bulb twice as often. A change
+is on air for `command_airtime`, or for 40 % of the interval where that is shorter. Short intervals are
+therefore less reliable; a bulb that misses a change keeps its old color until its next turn.
 
 Colors: `red, green, blue, purple, cyan, yellow, white`, or your own mix such as `{red: 100%, green: 40%}`.
 Every bulb starts on the first color.

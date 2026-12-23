@@ -150,6 +150,7 @@ void BrmeshHub::dump_config() {
   ESP_LOGCONFIG(TAG, "  Component version: %s", COMPONENT_VERSION);
   ESP_LOGCONFIG(TAG, "  Command airtime: %" PRIu32 " ms (continuous advertising per packet)",
                 this->get_command_airtime_ms());
+  ESP_LOGCONFIG(TAG, "  Drift interval: %" PRIu32 " ms", this->drift_interval_ms_);
   ESP_LOGCONFIG(TAG, "  Membership airtime: %" PRIu32 " ms per window", MEMBERSHIP_AIRTIME_MS);
   ESP_LOGCONFIG(TAG, "  Group refresh interval: %" PRIu32 " ms (0 = before every command)",
                 this->group_refresh_interval_ms_);
@@ -194,7 +195,7 @@ void BrmeshHub::set_key_hex(const std::string &key) {
 
 void BrmeshHub::send_light_state(uint16_t address, bool state, float brightness, float red, float green, float blue,
                                  bool has_rgb, bool has_color_temperature, float color_temperature,
-                                 uintptr_t owner, bool query_after) {
+                                 uintptr_t owner, bool query_after, uint32_t airtime_ms) {
   const uint8_t high = address >> 8;
   const uint8_t level = state ? scale_brightness_(brightness) : 0;
 
@@ -213,7 +214,8 @@ void BrmeshHub::send_light_state(uint16_t address, bool state, float brightness,
   if (this->query_after_write_ && query_after)
     after_write = [this, address]() { this->query_state(address); };
   this->send_command_(5, payload.data(), payload.size(), this->key_.data(), true, high, 0,
-                      this->get_command_airtime_ms(), 3, owner, after_write, address > 256);
+                      airtime_ms == 0 ? this->get_command_airtime_ms() : airtime_ms, 3, owner, after_write,
+                      address > 256);
 }
 
 void BrmeshHub::send_temp_group_light_state(const std::vector<uint16_t> &addresses, bool state, float brightness,
@@ -1356,6 +1358,9 @@ void BrmeshLight::loop() {
       this->schedule_drift_step_();
       return;
     }
+    // The interval was changed while the effect runs: do not sit out the old wait.
+    if (this->drift_scheduled_interval_ms_ != this->get_drift_interval_())
+      this->schedule_drift_step_();
     if (this->has_last_write_ && this->last_values_.get_state() > 0.0f &&
         static_cast<int32_t>(now - this->drift_next_step_ms_) >= 0) {
       this->drift_step_();
@@ -1513,10 +1518,24 @@ void BrmeshLight::cancel_drift_packets_() {
     this->parent_->cancel_pending(this->drift_owner_(slot));
 }
 
+uint32_t BrmeshLight::get_drift_interval_() const {
+  if (this->drift_interval_ms_ != 0 || this->parent_ == nullptr)
+    return this->drift_interval_ms_;
+  return this->parent_->get_drift_interval_ms();
+}
+
+uint32_t BrmeshLight::get_drift_step_airtime_() const {
+  // A full command airtime does not fit into a short interval. 40 % of the interval leaves room for a second
+  // light running the effect. A bulb that misses such a short step keeps its old color until its next turn.
+  return std::min(this->parent_->get_command_airtime_ms(), this->get_drift_interval_() / 5 * 2);
+}
+
 void BrmeshLight::schedule_drift_step_() {
   // 60 to 140 % of the interval, so that several lights running the effect do not fall into step.
-  const uint32_t spread = this->drift_interval_ms_ / 5 * 4;
-  uint32_t wait = this->drift_interval_ms_ - spread / 2;
+  const uint32_t interval = this->get_drift_interval_();
+  this->drift_scheduled_interval_ms_ = interval;
+  const uint32_t spread = interval / 5 * 4;
+  uint32_t wait = interval - spread / 2;
   if (spread > 0)
     wait += random_uint32() % (spread + 1);
   this->drift_next_step_ms_ = millis() + wait;
@@ -1603,7 +1622,7 @@ void BrmeshLight::drift_step_() {
   // One ordinary command to that bulb alone. No state query: the reply would only say what was just sent,
   // and the effect does not use it.
   this->parent_->send_light_state(member.address, true, brightness, color.red, color.green, color.blue, true, false,
-                                 0.0f, this->drift_owner_(0), false);
+                                 0.0f, this->drift_owner_(0), false, this->get_drift_step_airtime_());
 }
 
 void BrmeshLight::on_external_command(const std::vector<uint16_t> &addresses) {

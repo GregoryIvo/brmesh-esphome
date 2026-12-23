@@ -574,5 +574,27 @@ int main() {
   pair.stop_pairing(); test_now += 5000; discovery_from("3a3b3c3d3e3f", "01020304");
   check(pair.cached() == 3, "discovery frames are ignored outside pairing mode");
 
+  // An effect without its own interval follows the hub's, also while it runs.
+  {
+    reset(); TestHub hub; hub.initialize(); hub.set_drift_interval(10000);
+    BrmeshLight lamp; light::LightState lamp_state; lamp.set_parent(&hub); lamp.set_addresses({1, 2, 3, 4});
+    lamp.setup_state(&lamp_state); lamp_state.output = &lamp;
+    lamp.write_state(&lamp_state); lamp.loop(); hub.drain();
+    BrmeshDriftEffect effect("Follows the hub"); effect.init_internal(&lamp_state);
+    effect.add_color(1.0f, 0.0f, 0.0f); effect.add_color(0.0f, 1.0f, 0.0f);
+    lamp_state.effect = &effect; effect.start(); test_now += 300; lamp.loop(); hub.drain(); lamp.loop();
+    test_now += 5999; lamp.loop();
+    check(hub.queued() == 0, "without an interval of its own the effect uses the hub's");
+    hub.set_drift_interval(1000); lamp.loop(); test_now += 1401; lamp.loop();
+    check(hub.queued() == 1, "a shorter interval takes effect while the effect runs");
+    check(hub.front_airtime() == 400, "a quick step is on air for 40 % of the interval");
+    hub.drain(); hub.set_drift_interval(10000); lamp.loop(); test_now += 5999; lamp.loop();
+    check(hub.queued() == 0, "a longer interval takes effect while the effect runs");
+    test_now += 8002; lamp.loop();
+    check(hub.queued() == 1 && hub.front_airtime() == 1500, "a slow step keeps the full command airtime");
+    hub.set_drift_interval(1);
+    check(hub.get_drift_interval_ms() == 500, "the interval cannot go below 500 ms");
+  }
+
   return failures ? 1 : 0;
 }

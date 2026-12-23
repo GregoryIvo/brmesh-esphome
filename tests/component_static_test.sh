@@ -112,7 +112,7 @@ expect_file_contains "drift effect is registered as a light effect" \
 
 expect_file_contains "drift steps are sent without a state query" \
   "components/brmesh/brmesh.cpp" \
-  "0.0f, this->drift_owner_(0), false);"
+  "0.0f, this->drift_owner_(0), false, this->get_drift_step_airtime_());"
 
 # Ending a drift because something else commanded the bulbs must not send this light's own state.
 if sed -n '/void BrmeshLight::on_external_command/,/^}/p' "components/brmesh/brmesh.cpp" | grep -n "perform(\|make_call("; then
